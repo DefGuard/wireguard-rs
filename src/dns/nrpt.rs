@@ -1,7 +1,10 @@
 //! The Windows Name Resolution Policy Table, the one mechanism on that platform which picks a
 //! resolver per namespace.
 
-use std::net::IpAddr;
+use std::{
+    net::IpAddr,
+    time::{Duration, SystemTime},
+};
 
 /// Registry path holding the local (as opposed to group policy) Name Resolution Policy Table.
 pub(crate) const POLICY_CONFIG_PATH: &str =
@@ -82,4 +85,25 @@ pub(crate) fn multi_sz(values: &[String]) -> Vec<u16> {
     }
     buffer.push(0);
     buffer
+}
+
+/// WireGuard's REJECT_AFTER_TIME: past this a session can't carry data.
+pub(crate) const PEER_STALE_AFTER: Duration = Duration::from_secs(180);
+
+/// Whether any peer, given as (last handshake, keepalive), can answer split-DNS rules.
+///
+/// Peers without keepalive count as reachable: an idle tunnel never handshakes, and without the
+/// rules nothing would start one.
+pub(crate) fn tunnel_reachable(
+    peers: impl IntoIterator<Item = (Option<SystemTime>, u16)>,
+    now: SystemTime,
+) -> bool {
+    peers.into_iter().any(|(last_handshake, keepalive)| {
+        keepalive == 0
+            || last_handshake.is_some_and(|handshake| {
+                // Future handshakes (clock changes) count as recent.
+                handshake != SystemTime::UNIX_EPOCH
+                    && now.duration_since(handshake).unwrap_or_default() <= PEER_STALE_AFTER
+            })
+    })
 }

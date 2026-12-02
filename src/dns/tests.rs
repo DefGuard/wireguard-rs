@@ -374,3 +374,32 @@ fn only_names_in_the_tunnel_namespaces_are_registered() {
         &[".".to_string()]
     ));
 }
+
+#[test]
+fn tunnel_is_reachable_only_after_a_recent_handshake() {
+    use std::time::{Duration, SystemTime};
+
+    let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
+    let stale = now - nrpt::PEER_STALE_AFTER - Duration::from_secs(1);
+    let reachable =
+        |peers: &[(Option<SystemTime>, u16)]| nrpt::tunnel_reachable(peers.iter().copied(), now);
+
+    assert!(!reachable(&[]));
+    assert!(!reachable(&[(None, 25)]));
+    assert!(!reachable(&[(Some(SystemTime::UNIX_EPOCH), 25)]));
+    assert!(!reachable(&[(Some(stale), 25)]));
+    assert!(reachable(&[(Some(now - nrpt::PEER_STALE_AFTER), 25)]));
+    assert!(reachable(&[(Some(now), 25)]));
+    assert!(reachable(&[(Some(now + Duration::from_secs(5)), 25)]));
+    // One live peer is enough.
+    assert!(reachable(&[(Some(stale), 25), (Some(now), 25)]));
+}
+
+#[test]
+fn tunnel_without_keepalive_is_trusted() {
+    use std::time::SystemTime;
+
+    let now = SystemTime::now();
+    assert!(nrpt::tunnel_reachable([(None, 0)], now));
+    assert!(nrpt::tunnel_reachable([(None, 25), (None, 0)], now));
+}

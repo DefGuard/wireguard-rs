@@ -5,7 +5,8 @@ use std::{
     net::IpAddr,
     os::windows::ffi::OsStrExt,
     str::FromStr,
-    sync::{LazyLock, Mutex, MutexGuard, PoisonError},
+    sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError},
+    thread::{self, JoinHandle},
 };
 
 use ipnet::{IpNet, Ipv4Net, Ipv6Net};
@@ -66,6 +67,7 @@ static WIREGUARD_DLL: LazyLock<Mutex<Wireguard>> = LazyLock::new(|| {
 
 mod dns_leak_protection;
 mod dns_registration;
+mod nrpt_gate;
 
 /// DNS state of a Windows interface.
 #[derive(Default)]
@@ -74,11 +76,29 @@ pub(crate) struct WindowsDns {
     addresses: Mutex<Vec<IpAddr>>,
     registration: dns_registration::DnsRegistration,
     leak_protection: dns_leak_protection::DnsLeakProtection,
+    nrpt_gate: Mutex<Option<nrpt_gate::NrptGate>>,
 }
 
 /// Locks a mutex, ignoring poisoning.
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Spawns a named thread, logging a failure to start it.
+fn spawn(name: &str, body: impl FnOnce() + Send + 'static) -> Option<JoinHandle<()>> {
+    thread::Builder::new()
+        .name(name.to_string())
+        .spawn(body)
+        .inspect_err(|err| warn!("Failed to start the {name} thread: {err}"))
+        .ok()
+}
+
+impl WindowsDns {
+    fn stop_nrpt_gate(&self) {
+        // Dropped outside the lock, as it waits for the thread.
+        let gate = lock(&self.nrpt_gate).take();
+        drop(gate);
+    }
 }
 
 const IPV4_LABEL: &str = "IPv4";
@@ -581,7 +601,8 @@ impl WireguardInterfaceApi for WGApi<Kernel> {
             wireguard_nt::Adapter::create(&wireguard, &self.ifname, &self.ifname, None)
                 .map_err(WindowsError::from)?
         };
-        self.adapter = Some(adapter);
+        self.windows_dns.stop_nrpt_gate();
+        self.adapter = Some(Arc::new(adapter));
 
         if let Err(err) = sweep_orphaned_nrpt_rules() {
             warn!("Failed to remove the NRPT rules of interfaces which no longer exist: {err}");
@@ -752,7 +773,7 @@ impl WireguardInterfaceApi for WGApi<Kernel> {
                 config.mtu
             );
             update_ip_interface(luid, family, |row| {
-                row.UseAutomaticMetric = !all_traffic;
+                row.UseAutomaticMetric = u8::from(!all_traffic);
                 if all_traffic {
                     row.Metric = 0;
                 }
@@ -787,6 +808,8 @@ impl WireguardInterfaceApi for WGApi<Kernel> {
         self.deregister_from_dns();
         self.windows_dns.leak_protection.withdraw();
 
+        // Otherwise the gate could rewrite the rules cleared below.
+        self.windows_dns.stop_nrpt_gate();
         // NRPT rules outlive the adapter they were created for, so they have to be removed.
         match get_adapter_guid(&self.ifname) {
             Ok(guid) => {
@@ -842,6 +865,7 @@ impl WireguardInterfaceApi for WGApi<Kernel> {
         }
 
         // Replace whatever a previous connection of this interface left behind.
+        self.windows_dns.stop_nrpt_gate();
         clear_nrpt_rules(&interface_id)?;
 
         let namespaces = config.nrpt_namespaces();
@@ -850,8 +874,22 @@ impl WireguardInterfaceApi for WGApi<Kernel> {
                 "No domain has to be resolved through interface {}, so no NRPT rule is created",
                 self.ifname
             );
-        } else {
+        } else if config.default_route {
+            // Not gated: a dead full tunnel blocks the system resolvers too.
             write_nrpt_rules(&interface_id, &namespaces, config.servers)?;
+        } else {
+            let adapter = self
+                .adapter
+                .clone()
+                .ok_or_else(|| WindowsError::AdapterNotFound(self.ifname.clone()))?;
+            let gate = nrpt_gate::NrptGate::start(
+                adapter,
+                &self.ifname,
+                &interface_id,
+                &namespaces,
+                config.servers,
+            )?;
+            *lock(&self.windows_dns.nrpt_gate) = Some(gate);
         }
 
         // Split DNS keeps the servers off the adapter, or unrelated queries would go to the tunnel.

@@ -59,6 +59,9 @@ pub trait WireguardInterfaceApi {
     /// every other name keeps using the resolvers already configured on the system. See the
     /// [`dns`](crate::dns) module for what each platform backend is able to express.
     ///
+    /// On Windows, split-DNS domains go to the tunnel only while a peer has handshaked in the
+    /// last 180s (or has no keepalive), as Windows doesn't fall back to other resolvers.
+    ///
     /// # Returns
     ///
     /// Returns `Ok(())` if the DNS configuration is successfully set, or an

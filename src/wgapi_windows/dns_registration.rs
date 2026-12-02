@@ -8,7 +8,6 @@ use std::{
         Arc, Mutex, MutexGuard,
         mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError},
     },
-    thread,
     time::Duration,
 };
 
@@ -28,7 +27,7 @@ use windows::{
     core::{PCWSTR, PWSTR},
 };
 
-use super::{WindowsError, check, lock, str_to_wide_null_terminated};
+use super::{WindowsError, check, lock, spawn, str_to_wide_null_terminated};
 use crate::{
     dns::{DnsConfig, registration},
     wgapi::{Kernel, WGApi},
@@ -298,17 +297,6 @@ fn lock_unless_cancelled<'a>(
     (cancelled.try_recv() != Err(TryRecvError::Disconnected)).then_some(guard)
 }
 
-/// Spawns a named thread, logging a failure to start it.
-fn spawn(name: &str, body: impl FnOnce() + Send + 'static) -> bool {
-    match thread::Builder::new().name(name.to_string()).spawn(body) {
-        Ok(_) => true,
-        Err(err) => {
-            warn!("Failed to start the {name} thread: {err}");
-            false
-        }
-    }
-}
-
 /// Registers `records` in the background, first deleting records on another target (orphaning
 /// them if that fails) and taking over orphans on this one.
 fn register(records: DnsRecords, registered: Arc<Registered>, cancelled: Receiver<()>) {
@@ -451,7 +439,9 @@ impl WGApi<Kernel> {
                 let (sender, cancelled) = mpsc::channel();
                 if spawn("dns-registration", move || {
                     register(records, registered, cancelled);
-                }) {
+                })
+                .is_some()
+                {
                     *cancel = Some(sender);
                 }
             }
@@ -462,7 +452,9 @@ impl WGApi<Kernel> {
                     if let Some(mut current) = lock_unless_cancelled(&registered, &cancelled) {
                         retire_with_orphans(&mut current);
                     }
-                }) {
+                })
+                .is_some()
+                {
                     *cancel = Some(sender);
                 }
             }
@@ -484,7 +476,8 @@ impl WGApi<Kernel> {
             // Waits for an update in flight.
             retire_with_orphans(&mut lock(&registered));
             let _ = done.send(());
-        });
+        })
+        .is_some();
         if spawned && finished.recv_timeout(DEREGISTRATION_TIMEOUT).is_err() {
             warn!("Deleting the host's records from DNS is taking too long, disconnecting anyway");
         }
