@@ -4,6 +4,7 @@ use std::{
     mem,
     net::IpAddr,
     os::windows::ffi::OsStrExt,
+    ptr,
     str::FromStr,
     sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError},
     thread::{self, JoinHandle},
@@ -14,31 +15,29 @@ use thiserror::Error;
 use windows::{
     Win32::{
         Foundation::{
-            ERROR_BUFFER_OVERFLOW, ERROR_FILE_NOT_FOUND, ERROR_NO_MORE_ITEMS, FreeLibrary,
-            NO_ERROR, WIN32_ERROR,
+            ERROR_FILE_NOT_FOUND, ERROR_NO_MORE_ITEMS, FreeLibrary, NO_ERROR, WIN32_ERROR,
         },
         NetworkManagement::{
             IpHelper::{
                 ConvertInterfaceLuidToGuid, DNS_INTERFACE_SETTINGS,
                 DNS_INTERFACE_SETTINGS_VERSION1, DNS_SETTING_IPV6, DNS_SETTING_NAMESERVER,
-                DNS_SETTING_REGISTRATION_ENABLED, DNS_SETTING_SEARCHLIST, GAA_FLAG_INCLUDE_PREFIX,
-                GetAdaptersAddresses, GetIpInterfaceEntry, IP_ADAPTER_ADDRESSES_LH,
-                InitializeIpInterfaceEntry, MIB_IPINTERFACE_ROW, SetInterfaceDnsSettings,
-                SetIpInterfaceEntry,
+                DNS_SETTING_REGISTRATION_ENABLED, DNS_SETTING_SEARCHLIST, FreeMibTable,
+                GetIfTable2, GetIpInterfaceEntry, InitializeIpInterfaceEntry, MIB_IF_ROW2,
+                MIB_IF_TABLE2, MIB_IPINTERFACE_ROW, SetInterfaceDnsSettings, SetIpInterfaceEntry,
             },
             Ndis::NET_LUID_LH,
         },
-        Networking::WinSock::{ADDRESS_FAMILY, AF_INET, AF_INET6, AF_UNSPEC},
+        Networking::WinSock::{ADDRESS_FAMILY, AF_INET, AF_INET6},
         System::{
             LibraryLoader::{GetProcAddress, LoadLibraryW},
             Registry::{
-                HKEY, HKEY_LOCAL_MACHINE, KEY_ALL_ACCESS, KEY_WRITE, REG_DWORD, REG_MULTI_SZ,
-                REG_OPTION_NON_VOLATILE, REG_SAM_FLAGS, REG_SZ, REG_VALUE_TYPE, RegCreateKeyExW,
-                RegDeleteTreeW, RegEnumKeyExW, RegOpenKeyExW, RegSetValueExW,
+                HKEY, HKEY_LOCAL_MACHINE, KEY_ALL_ACCESS, KEY_READ, KEY_WRITE, REG_DWORD,
+                REG_MULTI_SZ, REG_OPTION_NON_VOLATILE, REG_SAM_FLAGS, REG_SZ, REG_VALUE_TYPE,
+                RegCreateKeyExW, RegDeleteTreeW, RegEnumKeyExW, RegOpenKeyExW, RegSetValueExW,
             },
         },
     },
-    core::{GUID, Owned, PCSTR, PCWSTR, PSTR, PWSTR},
+    core::{GUID, Owned, PCSTR, PCWSTR, PWSTR},
 };
 use wireguard_nt::{Wireguard, WireguardPeer};
 
@@ -76,7 +75,48 @@ pub(crate) struct WindowsDns {
     addresses: Mutex<Vec<IpAddr>>,
     registration: dns_registration::DnsRegistration,
     leak_protection: dns_leak_protection::DnsLeakProtection,
-    nrpt_gate: Mutex<Option<nrpt_gate::NrptGate>>,
+    /// The NRPT rules `set_dns` wrote; dropping them removes them.
+    nrpt_rules: Mutex<Option<NrptRules>>,
+    /// Set if `create_interface` created the adapter; closing it then removes the adapter too.
+    owns_adapter: bool,
+}
+
+/// An interface's NRPT rules and their watcher. Dropping removes the rules after stopping the
+/// watcher, so it can't rewrite them.
+struct NrptRules {
+    interface_id: String,
+    gate: Option<nrpt_gate::NrptGate>,
+    /// Set once the rules are removed or deliberately kept.
+    released: bool,
+}
+
+impl NrptRules {
+    /// Like dropping, but returns the error instead of logging it.
+    fn remove(mut self) -> Result<(), WindowsError> {
+        self.gate = None;
+        self.released = true;
+        remove_nrpt_rules(&self.interface_id).map(drop)
+    }
+
+    /// Stops the watcher, leaving the rules as they are.
+    fn leave_in_place(mut self) {
+        self.released = true;
+    }
+}
+
+impl Drop for NrptRules {
+    fn drop(&mut self) {
+        self.gate = None;
+        if !self.released
+            && let Err(err) = remove_nrpt_rules(&self.interface_id)
+        {
+            warn!(
+                "Failed to remove the NRPT rules of interface {}, they will be removed when \
+                orphaned rules are next swept: {err}",
+                self.interface_id
+            );
+        }
+    }
 }
 
 /// Locks a mutex, ignoring poisoning.
@@ -94,10 +134,24 @@ fn spawn(name: &str, body: impl FnOnce() + Send + 'static) -> Option<JoinHandle<
 }
 
 impl WindowsDns {
-    fn stop_nrpt_gate(&self) {
-        // Dropped outside the lock, as it waits for the thread.
-        let gate = lock(&self.nrpt_gate).take();
-        drop(gate);
+    /// Drop the result outside the lock, as dropping waits for the watcher thread.
+    fn take_nrpt_rules(&self) -> Option<NrptRules> {
+        lock(&self.nrpt_rules).take()
+    }
+}
+
+impl Drop for WindowsDns {
+    /// Covers callers that drop the API without `remove_interface`, e.g. after a failed setup.
+    fn drop(&mut self) {
+        let Some(rules) = self.take_nrpt_rules() else {
+            return;
+        };
+        // An opened adapter may be someone else's, and so may its rules.
+        if self.owns_adapter {
+            drop(rules);
+        } else {
+            rules.leave_in_place();
+        }
     }
 }
 
@@ -126,64 +180,24 @@ pub enum WindowsError {
     MissingPeerEndpoint(String),
 }
 
-/// Returns the adapter name of every network adapter on the host.
+/// Returns the GUID of every network interface, formatted by [`guid_to_string`].
 ///
-/// The adapter name is the interface's GUID in its `{...}` registry spelling.
-fn list_adapters() -> Result<Vec<String>, WindowsError> {
-    // We have to call `GetAdaptersAddresses` twice - first call to just get the `buffer_size` to hold the adapters.
-    // Before the second call we allocate the buffer with `buffer_size` capacity so that the call can actually
-    // store the adapters in the buffer.
-    let mut buffer_size: u32 = 0;
-    let mut result = unsafe {
-        // Sets the `buffer_size`
-        GetAdaptersAddresses(
-            AF_UNSPEC.0 as u32,
-            GAA_FLAG_INCLUDE_PREFIX,
-            None,
-            None,
-            &mut buffer_size,
-        )
+/// `GetIfTable2` snapshots in one call, so it can't race adapter changes, and it also lists
+/// interfaces that are down or not bound to IP.
+fn live_interface_ids() -> Result<Vec<String>, WindowsError> {
+    let mut table: *mut MIB_IF_TABLE2 = ptr::null_mut();
+    check(unsafe { GetIfTable2(&raw mut table) })?;
+    // SAFETY: `GetIfTable2` succeeded, so `table` is valid until `FreeMibTable` below.
+    let ids = unsafe {
+        let count = (*table).NumEntries as usize;
+        // `Table` is declared as a one-element array but holds `NumEntries` rows.
+        std::slice::from_raw_parts((&raw const (*table).Table).cast::<MIB_IF_ROW2>(), count)
+            .iter()
+            .map(|row| guid_to_string(&row.InterfaceGuid))
+            .collect()
     };
-
-    // We expect the overflow here, since `buffer_size = 0`. No overflow means no adapters.
-    if result != ERROR_BUFFER_OVERFLOW.0 {
-        return Err(WindowsError::EmptyInterfaceArrayError);
-    }
-
-    // Allocate the buffer and actually get the adapters
-    let mut buffer = vec![0u8; buffer_size as usize];
-    let addresses = buffer.as_mut_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>();
-    result = unsafe {
-        GetAdaptersAddresses(
-            u32::from(AF_UNSPEC.0),
-            GAA_FLAG_INCLUDE_PREFIX,
-            None,
-            Some(addresses),
-            &mut buffer_size,
-        )
-    };
-    if result != NO_ERROR.0 {
-        return Err(WindowsError::NonZeroReturnValue(result));
-    }
-
-    let mut adapters = Vec::new();
-    let mut current = buffer.as_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>();
-    while !current.is_null() {
-        // SAFETY:
-        // `current` comes from the linked list allocated and initialized by
-        // `GetAdaptersAddresses`. The pointer is valid, properly aligned,
-        // non-null (checked above), and the backing `buffer` lives for the
-        // duration of this loop. No concurrent mutation occurs, so aliasing
-        // rules are respected.
-        let adapter = unsafe { &*current };
-
-        let adapter_name = unsafe { PCSTR(PSTR(adapter.AdapterName.0).0).to_string()? };
-        adapters.push(adapter_name);
-
-        current = adapter.Next;
-    }
-
-    Ok(adapters)
+    unsafe { FreeMibTable(table.cast()) };
+    Ok(ids)
 }
 
 /// Loads IP interface configuration for given LUID and IP family.
@@ -275,6 +289,11 @@ fn adapter_guid(adapter: &wireguard_nt::Adapter) -> Result<GUID, WindowsError> {
     let mut guid = GUID::default();
     check(unsafe { ConvertInterfaceLuidToGuid(&raw const luid, &raw mut guid) })?;
     Ok(guid)
+}
+
+/// Returns the id an adapter's NRPT rules are named after.
+fn adapter_interface_id(adapter: &wireguard_nt::Adapter) -> Result<String, WindowsError> {
+    adapter_guid(adapter).map(|guid| guid_to_string(&guid))
 }
 
 /// Formats a GUID the way it is written into a registry key name, without the enclosing braces.
@@ -389,7 +408,23 @@ fn subkey_names(key: HKEY) -> Result<Vec<String>, WindowsError> {
 }
 
 /// Creates the NRPT rules resolving `namespaces` through `servers`.
+///
+/// All or nothing: partial rules would break resolution with nothing to retry.
 fn write_nrpt_rules(
+    interface_id: &str,
+    namespaces: &[String],
+    servers: &[IpAddr],
+) -> Result<(), WindowsError> {
+    let result = try_write_nrpt_rules(interface_id, namespaces, servers);
+    if result.is_err()
+        && let Err(err) = clear_nrpt_rules(interface_id)
+    {
+        warn!("Failed to roll back the partly written NRPT rules of {interface_id}: {err}");
+    }
+    result
+}
+
+fn try_write_nrpt_rules(
     interface_id: &str,
     namespaces: &[String],
     servers: &[IpAddr],
@@ -419,14 +454,12 @@ fn write_nrpt_rules(
     Ok(())
 }
 
-/// Returns the policy table key together with the rules this crate owns under it, as pairs of
-/// registry key name and the interface the rule belongs to.
-fn our_nrpt_rules() -> Result<Option<(Owned<HKEY>, Vec<(String, String)>)>, WindowsError> {
-    let Some(policy_config) = open_key(nrpt::POLICY_CONFIG_PATH, KEY_ALL_ACCESS)? else {
-        debug!(
-            "{} does not exist, so there is no NRPT rule to remove",
-            nrpt::POLICY_CONFIG_PATH
-        );
+/// Policy table key and our rules under it, as (key name, interface id) pairs.
+type OwnRules = (Owned<HKEY>, Vec<(String, String)>);
+
+/// Returns our NRPT rules, or `None` if there are none.
+fn our_nrpt_rules(access: REG_SAM_FLAGS) -> Result<Option<OwnRules>, WindowsError> {
+    let Some(policy_config) = open_key(nrpt::POLICY_CONFIG_PATH, access)? else {
         return Ok(None);
     };
 
@@ -443,23 +476,44 @@ fn our_nrpt_rules() -> Result<Option<(Owned<HKEY>, Vec<(String, String)>)>, Wind
     Ok((!rules.is_empty()).then_some((policy_config, rules)))
 }
 
-/// Deletes the named rules from the policy table.
+/// Counts the NRPT rules of the given interface.
+fn count_nrpt_rules(interface_id: &str) -> Result<usize, WindowsError> {
+    Ok(our_nrpt_rules(KEY_READ)?.map_or(0, |(_, rules)| {
+        rules
+            .iter()
+            .filter(|(_, id)| id.eq_ignore_ascii_case(interface_id))
+            .count()
+    }))
+}
+
+/// Deletes the named rules, returning how many were deleted.
+///
+/// Tries every rule and returns the first failure. Missing rules count as deleted, since other
+/// instances sweep the same table.
 fn delete_nrpt_rules(
     policy_config: HKEY,
     rules: impl IntoIterator<Item = String>,
-) -> Result<(), WindowsError> {
+) -> Result<usize, WindowsError> {
+    let mut deleted = 0;
+    let mut first_error = None;
     for rule in rules {
         debug!("Removing NRPT rule {rule}");
         let name = str_to_wide_null_terminated(&rule);
-        check(unsafe { RegDeleteTreeW(policy_config, PCWSTR(name.as_ptr())) })?;
+        let status = unsafe { RegDeleteTreeW(policy_config, PCWSTR(name.as_ptr())) };
+        if status == NO_ERROR || status == ERROR_FILE_NOT_FOUND {
+            deleted += 1;
+        } else {
+            warn!("Failed to remove NRPT rule {rule}: {}", status.0);
+            first_error.get_or_insert(WindowsError::NonZeroReturnValue(status.0));
+        }
     }
-    Ok(())
+    first_error.map_or(Ok(deleted), Err)
 }
 
-/// Removes every NRPT rule belonging to the given interface.
-fn clear_nrpt_rules(interface_id: &str) -> Result<(), WindowsError> {
-    let Some((policy_config, rules)) = our_nrpt_rules()? else {
-        return Ok(());
+/// Removes every NRPT rule belonging to the given interface, returning how many were removed.
+fn clear_nrpt_rules(interface_id: &str) -> Result<usize, WindowsError> {
+    let Some((policy_config, rules)) = our_nrpt_rules(KEY_ALL_ACCESS)? else {
+        return Ok(0);
     };
     delete_nrpt_rules(
         *policy_config,
@@ -470,33 +524,51 @@ fn clear_nrpt_rules(interface_id: &str) -> Result<(), WindowsError> {
     )
 }
 
+/// [`clear_nrpt_rules`], then flushes the DNS cache.
+fn remove_nrpt_rules(interface_id: &str) -> Result<usize, WindowsError> {
+    let result = clear_nrpt_rules(interface_id);
+    // Even on error, as some rules may be gone.
+    if !matches!(result, Ok(0)) {
+        flush_dns_cache();
+    }
+    result
+}
+
 /// Removes NRPT rules of interfaces that no longer exist, e.g. after a crash or reboot.
 ///
-/// Call it at startup: a leftover rule makes its domains unresolvable.
+/// Call it at startup, before resolving anything: leftover rules send their domains to
+/// unreachable servers. Safe to call while other interfaces are up.
 pub fn remove_orphaned_dns_rules() -> Result<(), WireguardInterfaceError> {
-    // Look at the policy table before the adapters: it holds no rule of ours on almost every
-    // host, and then there is nothing to match them against.
-    let Some((policy_config, rules)) = our_nrpt_rules()? else {
+    remove_stale_nrpt_rules(None)?;
+    Ok(())
+}
+
+/// Removes the rules of interfaces which no longer exist, and those of `also_stale`.
+fn remove_stale_nrpt_rules(also_stale: Option<&str>) -> Result<(), WindowsError> {
+    // Rules before interfaces: a rule is only written once its interface exists, so this order
+    // can't see a new rule without its interface.
+    let Some((policy_config, rules)) = our_nrpt_rules(KEY_ALL_ACCESS)? else {
         return Ok(());
     };
 
-    let live = list_adapters()?
+    let live = live_interface_ids()?;
+    let stale = rules
         .into_iter()
-        .map(|adapter_name| adapter_name.trim_matches(['{', '}']).to_string())
-        .collect::<Vec<_>>();
-    let orphaned = rules
-        .into_iter()
-        .filter(|(_, id)| !live.iter().any(|guid| guid.eq_ignore_ascii_case(id)))
+        .filter(|(_, id)| {
+            also_stale.is_some_and(|stale| stale.eq_ignore_ascii_case(id))
+                || !live.iter().any(|live| live.eq_ignore_ascii_case(id))
+        })
         .map(|(name, _)| name)
         .collect::<Vec<_>>();
-    if orphaned.is_empty() {
+    if stale.is_empty() {
         return Ok(());
     }
 
-    delete_nrpt_rules(*policy_config, orphaned)?;
-    // Drop lookups that failed while the rules were in place.
+    info!("Removing NRPT rules left behind by previous connections: {stale:?}");
+    let result = delete_nrpt_rules(*policy_config, stale);
+    // Even on partial failure, to drop lookups the removed rules broke.
     flush_dns_cache();
-    Ok(())
+    result.map(drop)
 }
 
 /// Flushes the DNS resolver cache.
@@ -583,20 +655,35 @@ impl WireguardInterfaceApi for WGApi<Kernel> {
 
         // Try to open the adapter. If it's not present create it.
         let wireguard = WIREGUARD_DLL.lock().expect("Failed to lock WIREGUARD_DLL");
-        let adapter = if let Ok(adapter) = wireguard_nt::Adapter::open(&wireguard, &self.ifname) {
-            debug!("Found existing adapter {}", self.ifname);
-            adapter
-        } else {
-            debug!("Adapter {} does not exist, creating", self.ifname);
-            wireguard_nt::Adapter::create(&wireguard, &self.ifname, &self.ifname, None)
-                .map_err(WindowsError::from)?
-        };
-        self.windows_dns.stop_nrpt_gate();
-        self.adapter = Some(Arc::new(adapter));
+        let (adapter, created) =
+            if let Ok(adapter) = wireguard_nt::Adapter::open(&wireguard, &self.ifname) {
+                debug!("Found existing adapter {}", self.ifname);
+                (adapter, false)
+            } else {
+                debug!("Adapter {} does not exist, creating", self.ifname);
+                let adapter =
+                    wireguard_nt::Adapter::create(&wireguard, &self.ifname, &self.ifname, None)
+                        .map_err(WindowsError::from)?;
+                (adapter, true)
+            };
+        drop(wireguard);
+        // Rules of a previous connection through this instance.
+        drop(self.windows_dns.take_nrpt_rules());
 
-        if let Err(err) = remove_orphaned_dns_rules() {
-            warn!("Failed to remove the NRPT rules of interfaces which no longer exist: {err}");
+        // The adapter has no DNS config yet, so any rule under its id is stale.
+        let own_id = adapter_interface_id(&adapter)
+            .inspect_err(|err| {
+                warn!(
+                    "Could not get the GUID of adapter {} to remove its stale NRPT rules: {err}",
+                    self.ifname
+                );
+            })
+            .ok();
+        if let Err(err) = remove_stale_nrpt_rules(own_id.as_deref()) {
+            warn!("Failed to remove NRPT rules left behind by previous connections: {err}");
         }
+        self.windows_dns.owns_adapter = created;
+        self.adapter = Some(Arc::new(adapter));
 
         info!("Opened/created interface {}", self.ifname);
         Ok(())
@@ -798,24 +885,22 @@ impl WireguardInterfaceApi for WGApi<Kernel> {
         self.deregister_from_dns();
         self.windows_dns.leak_protection.withdraw();
 
-        // Otherwise the gate could rewrite the rules cleared below.
-        self.windows_dns.stop_nrpt_gate();
         // NRPT rules outlive the adapter they were created for, so they have to be removed.
-        if let Some(adapter) = &self.adapter {
-            match adapter_guid(adapter) {
-                Ok(guid) => {
-                    clear_nrpt_rules(&guid_to_string(&guid))?;
-                    flush_dns_cache();
-                }
-                Err(err) => warn!(
-                    "Could not get the GUID of adapter {} to clean up its NRPT rules, they will \
-                    be removed when orphaned rules are next swept: {err}",
+        let result = self
+            .windows_dns
+            .take_nrpt_rules()
+            .map_or(Ok(()), NrptRules::remove)
+            .inspect_err(|err| {
+                error!(
+                    "Failed to remove the NRPT rules of interface {}, they will be removed when \
+                    orphaned rules are next swept: {err}",
                     self.ifname
-                ),
-            }
-        }
+                );
+            });
 
+        // Tear down regardless: leftover rules become orphans for the next sweep.
         self.adapter = None;
+        result?;
         info!("Interface {} removed successfully", self.ifname);
         Ok(())
     }
@@ -861,27 +946,36 @@ impl WireguardInterfaceApi for WGApi<Kernel> {
         }
 
         // Replace whatever a previous connection of this interface left behind.
-        self.windows_dns.stop_nrpt_gate();
+        drop(self.windows_dns.take_nrpt_rules());
         clear_nrpt_rules(&interface_id)?;
 
         let namespaces = config.nrpt_namespaces();
-        if namespaces.is_empty() {
+        let gate = if namespaces.is_empty() {
             debug!(
                 "No domain has to be resolved through interface {}, so no NRPT rule is created",
                 self.ifname
             );
+            None
         } else if config.default_route {
             // Not gated: a dead full tunnel blocks the system resolvers too.
             write_nrpt_rules(&interface_id, &namespaces, config.servers)?;
+            None
         } else {
-            let gate = nrpt_gate::NrptGate::start(
+            Some(nrpt_gate::NrptGate::start(
                 adapter,
                 &self.ifname,
                 &interface_id,
                 &namespaces,
                 config.servers,
-            )?;
-            *lock(&self.windows_dns.nrpt_gate) = Some(gate);
+            )?)
+        };
+        if !namespaces.is_empty() {
+            // Stored now so a failure below still removes them.
+            *lock(&self.windows_dns.nrpt_rules) = Some(NrptRules {
+                interface_id: interface_id.clone(),
+                gate,
+                released: false,
+            });
         }
 
         // Split DNS keeps the servers off the adapter, or unrelated queries would go to the tunnel.

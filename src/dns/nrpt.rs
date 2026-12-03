@@ -21,6 +21,11 @@ pub(crate) const RULE_VERSION: u32 = 1;
 /// so longer domain lists have to be spread over several rules.
 pub(crate) const MAX_NAMESPACES_PER_RULE: usize = 50;
 
+/// Number of rules needed to hold `namespaces` namespaces.
+pub(crate) const fn rule_count(namespaces: usize) -> usize {
+    namespaces.div_ceil(MAX_NAMESPACES_PER_RULE)
+}
+
 /// Prefix of every NRPT rule key owned by this crate.
 ///
 /// Rule keys are named after the interface they belong to, which makes it possible to replace or

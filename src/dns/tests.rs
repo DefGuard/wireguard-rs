@@ -248,6 +248,18 @@ fn rules_of_other_software_are_not_recognized_as_ours() {
 }
 
 #[test]
+fn nrpt_rule_count_matches_how_namespaces_are_chunked() {
+    for namespaces in [0, 1, 49, 50, 51, 100, 101] {
+        let names = vec![String::new(); namespaces];
+        assert_eq!(
+            nrpt::rule_count(namespaces),
+            names.chunks(nrpt::MAX_NAMESPACES_PER_RULE).count(),
+            "{namespaces} namespaces"
+        );
+    }
+}
+
+#[test]
 fn nrpt_servers_are_semicolon_separated() {
     let servers = [
         IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 0, 1)),
