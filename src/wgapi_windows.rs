@@ -19,17 +19,17 @@ use windows::{
         },
         NetworkManagement::{
             IpHelper::{
-                DNS_INTERFACE_SETTINGS, DNS_INTERFACE_SETTINGS_VERSION1, DNS_SETTING_IPV6,
-                DNS_SETTING_NAMESERVER, DNS_SETTING_REGISTRATION_ENABLED, DNS_SETTING_SEARCHLIST,
-                GAA_FLAG_INCLUDE_PREFIX, GetAdaptersAddresses, GetIpInterfaceEntry,
-                IP_ADAPTER_ADDRESSES_LH, InitializeIpInterfaceEntry, MIB_IPINTERFACE_ROW,
-                SetInterfaceDnsSettings, SetIpInterfaceEntry,
+                ConvertInterfaceLuidToGuid, DNS_INTERFACE_SETTINGS,
+                DNS_INTERFACE_SETTINGS_VERSION1, DNS_SETTING_IPV6, DNS_SETTING_NAMESERVER,
+                DNS_SETTING_REGISTRATION_ENABLED, DNS_SETTING_SEARCHLIST, GAA_FLAG_INCLUDE_PREFIX,
+                GetAdaptersAddresses, GetIpInterfaceEntry, IP_ADAPTER_ADDRESSES_LH,
+                InitializeIpInterfaceEntry, MIB_IPINTERFACE_ROW, SetInterfaceDnsSettings,
+                SetIpInterfaceEntry,
             },
             Ndis::NET_LUID_LH,
         },
         Networking::WinSock::{ADDRESS_FAMILY, AF_INET, AF_INET6, AF_UNSPEC},
         System::{
-            Com::CLSIDFromString,
             LibraryLoader::{GetProcAddress, LoadLibraryW},
             Registry::{
                 HKEY, HKEY_LOCAL_MACHINE, KEY_ALL_ACCESS, KEY_WRITE, REG_DWORD, REG_MULTI_SZ,
@@ -126,19 +126,10 @@ pub enum WindowsError {
     MissingPeerEndpoint(String),
 }
 
-/// Converts a string representation of a GUID into a `windows::core::GUID`.
-/// Example guid string: "{6B29FC40-CA47-1067-B31D-00DD010662DA}".
-fn guid_from_str(s: &str) -> Result<GUID, WindowsError> {
-    let wide = str_to_wide_null_terminated(s);
-    let guid = unsafe { CLSIDFromString(PCWSTR(wide.as_ptr())).map_err(WindowsError::from)? };
-    Ok(guid)
-}
-
-/// Returns the friendly name and the adapter name of every network adapter on the host.
+/// Returns the adapter name of every network adapter on the host.
 ///
-/// The adapter name is the interface's GUID in its `{...}` registry spelling, which is what
-/// [`get_adapter_guid`] parses and what the NRPT rule keys are named after.
-fn list_adapters() -> Result<Vec<(String, String)>, WindowsError> {
+/// The adapter name is the interface's GUID in its `{...}` registry spelling.
+fn list_adapters() -> Result<Vec<String>, WindowsError> {
     // We have to call `GetAdaptersAddresses` twice - first call to just get the `buffer_size` to hold the adapters.
     // Before the second call we allocate the buffer with `buffer_size` capacity so that the call can actually
     // store the adapters in the buffer.
@@ -186,31 +177,13 @@ fn list_adapters() -> Result<Vec<(String, String)>, WindowsError> {
         // rules are respected.
         let adapter = unsafe { &*current };
 
-        let friendly_name = unsafe { PCWSTR(adapter.FriendlyName.0).to_string()? };
         let adapter_name = unsafe { PCSTR(PSTR(adapter.AdapterName.0).0).to_string()? };
-        adapters.push((friendly_name, adapter_name));
+        adapters.push(adapter_name);
 
         current = adapter.Next;
     }
 
     Ok(adapters)
-}
-
-/// Returns the GUID of a network adapter given its name.
-/// Example adapter name: "Ethernet", "WireGuard".
-fn get_adapter_guid(adapter_name: &str) -> Result<GUID, WindowsError> {
-    debug!("Finding adapter {adapter_name}");
-    let adapter = list_adapters()?
-        .into_iter()
-        .find_map(|(friendly_name, name)| (friendly_name == adapter_name).then_some(name));
-    match adapter {
-        Some(name) => {
-            let guid = guid_from_str(&name)?;
-            info!("Found adapter {adapter_name}, GUID: {guid:?}");
-            Ok(guid)
-        }
-        None => Err(WindowsError::AdapterNotFound(adapter_name.to_string())),
-    }
 }
 
 /// Loads IP interface configuration for given LUID and IP family.
@@ -292,6 +265,16 @@ impl From<wireguard_nt::WireguardInterface> for Host {
 /// Converts an str to wide (u16), null-terminated
 fn str_to_wide_null_terminated(s: &str) -> Vec<u16> {
     OsStr::new(s).encode_wide().chain(Some(0)).collect()
+}
+
+/// Returns the GUID of an adapter by handle, which still works if the user renames it.
+fn adapter_guid(adapter: &wireguard_nt::Adapter) -> Result<GUID, WindowsError> {
+    let luid = NET_LUID_LH {
+        Value: adapter.get_luid(),
+    };
+    let mut guid = GUID::default();
+    check(unsafe { ConvertInterfaceLuidToGuid(&raw const luid, &raw mut guid) })?;
+    Ok(guid)
 }
 
 /// Formats a GUID the way it is written into a registry key name, without the enclosing braces.
@@ -487,8 +470,10 @@ fn clear_nrpt_rules(interface_id: &str) -> Result<(), WindowsError> {
     )
 }
 
-/// Removes the NRPT rules of interfaces which no longer exist.
-fn sweep_orphaned_nrpt_rules() -> Result<(), WindowsError> {
+/// Removes NRPT rules of interfaces that no longer exist, e.g. after a crash or reboot.
+///
+/// Call it at startup: a leftover rule makes its domains unresolvable.
+pub fn remove_orphaned_dns_rules() -> Result<(), WireguardInterfaceError> {
     // Look at the policy table before the adapters: it holds no rule of ours on almost every
     // host, and then there is nothing to match them against.
     let Some((policy_config, rules)) = our_nrpt_rules()? else {
@@ -497,16 +482,21 @@ fn sweep_orphaned_nrpt_rules() -> Result<(), WindowsError> {
 
     let live = list_adapters()?
         .into_iter()
-        .map(|(_, adapter_name)| adapter_name.trim_matches(['{', '}']).to_string())
+        .map(|adapter_name| adapter_name.trim_matches(['{', '}']).to_string())
         .collect::<Vec<_>>();
+    let orphaned = rules
+        .into_iter()
+        .filter(|(_, id)| !live.iter().any(|guid| guid.eq_ignore_ascii_case(id)))
+        .map(|(name, _)| name)
+        .collect::<Vec<_>>();
+    if orphaned.is_empty() {
+        return Ok(());
+    }
 
-    delete_nrpt_rules(
-        *policy_config,
-        rules
-            .into_iter()
-            .filter(|(_, id)| !live.iter().any(|guid| guid.eq_ignore_ascii_case(id)))
-            .map(|(name, _)| name),
-    )
+    delete_nrpt_rules(*policy_config, orphaned)?;
+    // Drop lookups that failed while the rules were in place.
+    flush_dns_cache();
+    Ok(())
 }
 
 /// Flushes the DNS resolver cache.
@@ -604,7 +594,7 @@ impl WireguardInterfaceApi for WGApi<Kernel> {
         self.windows_dns.stop_nrpt_gate();
         self.adapter = Some(Arc::new(adapter));
 
-        if let Err(err) = sweep_orphaned_nrpt_rules() {
+        if let Err(err) = remove_orphaned_dns_rules() {
             warn!("Failed to remove the NRPT rules of interfaces which no longer exist: {err}");
         }
 
@@ -811,16 +801,18 @@ impl WireguardInterfaceApi for WGApi<Kernel> {
         // Otherwise the gate could rewrite the rules cleared below.
         self.windows_dns.stop_nrpt_gate();
         // NRPT rules outlive the adapter they were created for, so they have to be removed.
-        match get_adapter_guid(&self.ifname) {
-            Ok(guid) => {
-                clear_nrpt_rules(&guid_to_string(&guid))?;
-                flush_dns_cache();
+        if let Some(adapter) = &self.adapter {
+            match adapter_guid(adapter) {
+                Ok(guid) => {
+                    clear_nrpt_rules(&guid_to_string(&guid))?;
+                    flush_dns_cache();
+                }
+                Err(err) => warn!(
+                    "Could not get the GUID of adapter {} to clean up its NRPT rules, they will \
+                    be removed when orphaned rules are next swept: {err}",
+                    self.ifname
+                ),
             }
-            Err(err) => debug!(
-                "Could not find adapter {} to clean up its NRPT rules, they will be removed the \
-                next time an interface is created: {err}",
-                self.ifname
-            ),
         }
 
         self.adapter = None;
@@ -856,7 +848,11 @@ impl WireguardInterfaceApi for WGApi<Kernel> {
     /// Sets the DNS configuration for the interface.
     fn set_dns(&self, config: &DnsConfig<'_>) -> Result<(), WireguardInterfaceError> {
         debug!("Configuring DNS for interface {}: {config:?}", self.ifname);
-        let guid = get_adapter_guid(&self.ifname)?;
+        let adapter = self
+            .adapter
+            .clone()
+            .ok_or_else(|| WindowsError::AdapterNotFound(self.ifname.clone()))?;
+        let guid = adapter_guid(&adapter)?;
         let interface_id = guid_to_string(&guid);
 
         // Block leaks before full-tunnel DNS goes live; unblock only once split DNS is in place.
@@ -878,10 +874,6 @@ impl WireguardInterfaceApi for WGApi<Kernel> {
             // Not gated: a dead full tunnel blocks the system resolvers too.
             write_nrpt_rules(&interface_id, &namespaces, config.servers)?;
         } else {
-            let adapter = self
-                .adapter
-                .clone()
-                .ok_or_else(|| WindowsError::AdapterNotFound(self.ifname.clone()))?;
             let gate = nrpt_gate::NrptGate::start(
                 adapter,
                 &self.ifname,

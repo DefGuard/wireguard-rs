@@ -85,6 +85,8 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 // public re-exports
 pub use wgapi::{Kernel, Userspace, WGApi};
+#[cfg(target_os = "windows")]
+pub use wgapi_windows::remove_orphaned_dns_rules;
 pub use wireguard_interface::WireguardInterfaceApi;
 
 use self::{error::WireguardInterfaceError, host::Host, key::Key, net::IpAddrMask, peer::Peer};
