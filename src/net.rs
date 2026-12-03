@@ -90,7 +90,7 @@ impl IpAddrMask {
 
     /// Returns `true` if the address is a default route (`0.0.0.0/0` or `::/0`).
     #[must_use]
-    pub(crate) fn is_default_route(&self) -> bool {
+    pub fn is_default_route(&self) -> bool {
         self.address.is_unspecified() && self.cidr == 0
     }
 
