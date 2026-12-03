@@ -158,26 +158,28 @@ impl Drop for WindowsDns {
 const IPV4_LABEL: &str = "IPv4";
 const IPV6_LABEL: &str = "IPv6";
 
+/// Errors of the Windows backend.
 #[derive(Debug, Error)]
 pub enum WindowsError {
-    #[error("Empty interface array")]
-    EmptyInterfaceArrayError,
-    #[error("Invalid adapter id: {0}")]
-    InvalidAdapterId(String),
-    #[error("Non-zero return value: {0}")]
-    NonZeroReturnValue(u32),
+    /// A Win32 call failed with this error code.
+    #[error("Windows error {0}: {msg}", msg = win32_message(*.0))]
+    Win32(u32),
+    /// The interface has no adapter, or it has no IP interface.
     #[error("Adapter not found: {0}")]
     AdapterNotFound(String),
     #[error(transparent)]
-    WireguardNtError(#[from] wireguard_nt::Error),
+    WireguardNt(#[from] wireguard_nt::Error),
     #[error(transparent)]
-    FromUtf16Error(#[from] std::string::FromUtf16Error),
+    Utf16(#[from] std::string::FromUtf16Error),
     #[error(transparent)]
-    FromUtf8Error(#[from] std::string::FromUtf8Error),
-    #[error(transparent)]
-    WindowsCoreError(#[from] windows::core::Error),
+    Windows(#[from] windows::core::Error),
     #[error("Missing peer endpoint for peer {0}")]
     MissingPeerEndpoint(String),
+}
+
+/// Describes a Win32 error code the way Windows does.
+fn win32_message(code: u32) -> String {
+    windows::core::Error::from_hresult(WIN32_ERROR(code).to_hresult()).message()
 }
 
 /// Returns the GUID of every network interface, formatted by [`guid_to_string`].
@@ -227,18 +229,13 @@ fn update_ip_interface<F>(
 where
     F: FnOnce(&mut MIB_IPINTERFACE_ROW),
 {
-    let mut row = get_ip_interface(luid, family).map_err(|err| {
-        error!("GetIpInterfaceEntry call failed, error value: {}", err.0);
-        WindowsError::NonZeroReturnValue(err.0)
-    })?;
+    let mut row = get_ip_interface(luid, family)
+        .map_err(|err| WindowsError::Win32(err.0))
+        .inspect_err(|err| error!("GetIpInterfaceEntry call failed: {err}"))?;
 
     update(&mut row);
-    let res = unsafe { SetIpInterfaceEntry(&mut row) };
-    if res.0 != 0 {
-        error!("SetIpInterfaceEntry call failed, error value: {}", res.0);
-        return Err(WindowsError::NonZeroReturnValue(res.0));
-    }
-    Ok(())
+    check(unsafe { SetIpInterfaceEntry(&mut row) })
+        .inspect_err(|err| error!("SetIpInterfaceEntry call failed: {err}"))
 }
 
 impl From<WireguardPeer> for Peer {
@@ -312,12 +309,12 @@ fn as_bytes(buffer: &[u16]) -> &[u8] {
     unsafe { std::slice::from_raw_parts(buffer.as_ptr().cast::<u8>(), size_of_val(buffer)) }
 }
 
-/// Turns the status a registry call returns into a `Result`.
+/// Turns the status a Win32 call returns into a `Result`.
 fn check(status: WIN32_ERROR) -> Result<(), WindowsError> {
     if status == NO_ERROR {
         Ok(())
     } else {
-        Err(WindowsError::NonZeroReturnValue(status.0))
+        Err(WindowsError::Win32(status.0))
     }
 }
 
@@ -504,7 +501,7 @@ fn delete_nrpt_rules(
             deleted += 1;
         } else {
             warn!("Failed to remove NRPT rule {rule}: {}", status.0);
-            first_error.get_or_insert(WindowsError::NonZeroReturnValue(status.0));
+            first_error.get_or_insert(WindowsError::Win32(status.0));
         }
     }
     first_error.map_or(Ok(deleted), Err)
@@ -639,10 +636,7 @@ fn set_interface_dns(
             ..Default::default()
         };
 
-        let status = unsafe { SetInterfaceDnsSettings(guid, &settings) };
-        if status != NO_ERROR {
-            return Err(WindowsError::NonZeroReturnValue(status.0));
-        }
+        check(unsafe { SetInterfaceDnsSettings(guid, &settings) })?;
     }
 
     Ok(())

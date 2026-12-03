@@ -13,6 +13,8 @@
 //! use x25519_dalek::{EphemeralSecret, PublicKey};
 //! use defguard_wireguard_rs::{InterfaceConfiguration, Userspace, WGApi, WireguardInterfaceApi, peer::Peer};
 //! # use defguard_wireguard_rs::error::WireguardInterfaceError;
+//! # // The userspace backend is only implemented on Unix.
+//! # #[cfg(unix)] {
 //!
 //! // Create new API struct for interface
 //! let ifname: String = if cfg!(target_os = "linux") || cfg!(target_os = "freebsd") {
@@ -48,6 +50,7 @@
 //!
 //! // Remove host interface
 //! wgapi.remove_interface()?;
+//! # }
 //! # Ok::<(), WireguardInterfaceError>(())
 //! ```
 
