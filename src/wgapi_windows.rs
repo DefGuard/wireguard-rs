@@ -4,7 +4,6 @@ use std::{
     mem,
     net::IpAddr,
     os::windows::ffi::OsStrExt,
-    ptr,
     str::FromStr,
     sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError},
     thread::{self, JoinHandle},
@@ -15,19 +14,22 @@ use thiserror::Error;
 use windows::{
     Win32::{
         Foundation::{
-            ERROR_FILE_NOT_FOUND, ERROR_NO_MORE_ITEMS, FreeLibrary, NO_ERROR, WIN32_ERROR,
+            ERROR_BUFFER_OVERFLOW, ERROR_FILE_NOT_FOUND, ERROR_NO_DATA, ERROR_NO_MORE_ITEMS,
+            FreeLibrary, NO_ERROR, WIN32_ERROR,
         },
         NetworkManagement::{
             IpHelper::{
                 ConvertInterfaceLuidToGuid, DNS_INTERFACE_SETTINGS,
                 DNS_INTERFACE_SETTINGS_VERSION1, DNS_SETTING_IPV6, DNS_SETTING_NAMESERVER,
-                DNS_SETTING_REGISTRATION_ENABLED, DNS_SETTING_SEARCHLIST, FreeMibTable,
-                GetIfTable2, GetIpInterfaceEntry, InitializeIpInterfaceEntry, MIB_IF_ROW2,
-                MIB_IF_TABLE2, MIB_IPINTERFACE_ROW, SetInterfaceDnsSettings, SetIpInterfaceEntry,
+                DNS_SETTING_REGISTRATION_ENABLED, DNS_SETTING_SEARCHLIST, GAA_FLAG_SKIP_ANYCAST,
+                GAA_FLAG_SKIP_DNS_SERVER, GAA_FLAG_SKIP_FRIENDLY_NAME, GAA_FLAG_SKIP_MULTICAST,
+                GAA_FLAG_SKIP_UNICAST, GetAdaptersAddresses, GetIpInterfaceEntry,
+                IP_ADAPTER_ADDRESSES_LH, InitializeIpInterfaceEntry, MIB_IPINTERFACE_ROW,
+                SetInterfaceDnsSettings, SetIpInterfaceEntry,
             },
             Ndis::NET_LUID_LH,
         },
-        Networking::WinSock::{ADDRESS_FAMILY, AF_INET, AF_INET6},
+        Networking::WinSock::{ADDRESS_FAMILY, AF_INET, AF_INET6, AF_UNSPEC},
         System::{
             LibraryLoader::{GetProcAddress, LoadLibraryW},
             Registry::{
@@ -182,24 +184,50 @@ fn win32_message(code: u32) -> String {
     windows::core::Error::from_hresult(WIN32_ERROR(code).to_hresult()).message()
 }
 
-/// Returns the GUID of every network interface, formatted by [`guid_to_string`].
+/// Returns the GUID of every present network adapter, formatted by [`guid_to_string`].
 ///
-/// `GetIfTable2` snapshots in one call, so it can't race adapter changes, and it also lists
-/// interfaces that are down or not bound to IP.
+/// Not `GetIfTable2`: it keeps listing the adapter of a process that died without removing it,
+/// a phantom device until wireguard-nt next cleans up, so that adapter's rules were never swept.
 fn live_interface_ids() -> Result<Vec<String>, WindowsError> {
-    let mut table: *mut MIB_IF_TABLE2 = ptr::null_mut();
-    check(unsafe { GetIfTable2(&raw mut table) })?;
-    // SAFETY: `GetIfTable2` succeeded, so `table` is valid until `FreeMibTable` below.
-    let ids = unsafe {
-        let count = (*table).NumEntries as usize;
-        // `Table` is declared as a one-element array but holds `NumEntries` rows.
-        std::slice::from_raw_parts((&raw const (*table).Table).cast::<MIB_IF_ROW2>(), count)
-            .iter()
-            .map(|row| guid_to_string(&row.InterfaceGuid))
-            .collect()
-    };
-    unsafe { FreeMibTable(table.cast()) };
-    Ok(ids)
+    let flags = GAA_FLAG_SKIP_UNICAST
+        | GAA_FLAG_SKIP_ANYCAST
+        | GAA_FLAG_SKIP_MULTICAST
+        | GAA_FLAG_SKIP_DNS_SERVER
+        | GAA_FLAG_SKIP_FRIENDLY_NAME;
+    let mut size: u32 = 16 * 1024;
+    loop {
+        // u64 elements keep the buffer aligned for IP_ADAPTER_ADDRESSES_LH
+        let mut buffer = vec![0u64; (size as usize).div_ceil(size_of::<u64>())];
+        let first = buffer.as_mut_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>();
+        let status = WIN32_ERROR(unsafe {
+            GetAdaptersAddresses(
+                u32::from(AF_UNSPEC.0),
+                flags,
+                None,
+                Some(first),
+                &raw mut size,
+            )
+        });
+        if status == ERROR_BUFFER_OVERFLOW {
+            continue;
+        }
+        if status == ERROR_NO_DATA {
+            return Ok(Vec::new());
+        }
+        check(status)?;
+
+        let mut ids = Vec::new();
+        let mut current = first.cast_const();
+        while !current.is_null() {
+            // SAFETY: `GetAdaptersAddresses` succeeded, so the list is valid while `buffer` lives.
+            let adapter = unsafe { &*current };
+            let mut guid = GUID::default();
+            check(unsafe { ConvertInterfaceLuidToGuid(&raw const adapter.Luid, &raw mut guid) })?;
+            ids.push(guid_to_string(&guid));
+            current = adapter.Next;
+        }
+        return Ok(ids);
+    }
 }
 
 /// Loads IP interface configuration for given LUID and IP family.
