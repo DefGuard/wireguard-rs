@@ -248,6 +248,18 @@ fn rules_of_other_software_are_not_recognized_as_ours() {
 }
 
 #[test]
+fn nrpt_rule_count_matches_how_namespaces_are_chunked() {
+    for namespaces in [0, 1, 49, 50, 51, 100, 101] {
+        let names = vec![String::new(); namespaces];
+        assert_eq!(
+            nrpt::rule_count(namespaces),
+            names.chunks(nrpt::MAX_NAMESPACES_PER_RULE).count(),
+            "{namespaces} namespaces"
+        );
+    }
+}
+
+#[test]
 fn nrpt_servers_are_semicolon_separated() {
     let servers = [
         IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 0, 1)),
@@ -373,4 +385,33 @@ fn only_names_in_the_tunnel_namespaces_are_registered() {
         "host.anything",
         &[".".to_string()]
     ));
+}
+
+#[test]
+fn tunnel_is_reachable_only_after_a_recent_handshake() {
+    use std::time::{Duration, SystemTime};
+
+    let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
+    let stale = now - nrpt::PEER_STALE_AFTER - Duration::from_secs(1);
+    let reachable =
+        |peers: &[(Option<SystemTime>, u16)]| nrpt::tunnel_reachable(peers.iter().copied(), now);
+
+    assert!(!reachable(&[]));
+    assert!(!reachable(&[(None, 25)]));
+    assert!(!reachable(&[(Some(SystemTime::UNIX_EPOCH), 25)]));
+    assert!(!reachable(&[(Some(stale), 25)]));
+    assert!(reachable(&[(Some(now - nrpt::PEER_STALE_AFTER), 25)]));
+    assert!(reachable(&[(Some(now), 25)]));
+    assert!(reachable(&[(Some(now + Duration::from_secs(5)), 25)]));
+    // One live peer is enough.
+    assert!(reachable(&[(Some(stale), 25), (Some(now), 25)]));
+}
+
+#[test]
+fn tunnel_without_keepalive_is_trusted() {
+    use std::time::SystemTime;
+
+    let now = SystemTime::now();
+    assert!(nrpt::tunnel_reachable([(None, 0)], now));
+    assert!(nrpt::tunnel_reachable([(None, 25), (None, 0)], now));
 }

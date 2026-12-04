@@ -1,6 +1,6 @@
 [package]
 name = "defguard_wireguard_rs"
-version = "0.12.6"
+version = "0.12.7"
 edition = "2024"
 rust-version = "1.95"
 description = "A unified multi-platform high-level API for managing WireGuard interfaces"
@@ -31,7 +31,7 @@ libc = { version = "0.2", default-features = false }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 ipnet = "2.11"
-windows = { version = "0.62", features = [
+windows = { version = "0.101", features = [
     "Win32_NetworkManagement_Dns",
     "Win32_NetworkManagement_IpHelper",
     "Win32_NetworkManagement_Ndis",

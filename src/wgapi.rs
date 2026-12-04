@@ -7,6 +7,9 @@ use std::{
     sync::{Mutex, MutexGuard, PoisonError},
 };
 
+#[cfg(target_os = "windows")]
+use std::sync::Arc;
+
 #[cfg(unix)]
 use defguard_boringtun::device::DeviceHandle;
 #[cfg(target_os = "windows")]
@@ -35,7 +38,8 @@ pub struct WGApi<API = Kernel> {
     #[cfg(unix)]
     pub(super) device_handle: Option<DeviceHandle>,
     #[cfg(target_os = "windows")]
-    pub(super) adapter: Option<Adapter>,
+    // Shared with the NRPT gate.
+    pub(super) adapter: Option<Arc<Adapter>>,
     #[cfg(target_os = "windows")]
     pub(super) windows_dns: WindowsDns,
     #[cfg(any(target_os = "freebsd", target_os = "macos", target_os = "netbsd"))]

@@ -13,6 +13,8 @@
 //! use x25519_dalek::{EphemeralSecret, PublicKey};
 //! use defguard_wireguard_rs::{InterfaceConfiguration, Userspace, WGApi, WireguardInterfaceApi, peer::Peer};
 //! # use defguard_wireguard_rs::error::WireguardInterfaceError;
+//! # // The userspace backend is only implemented on Unix.
+//! # #[cfg(unix)] {
 //!
 //! // Create new API struct for interface
 //! let ifname: String = if cfg!(target_os = "linux") || cfg!(target_os = "freebsd") {
@@ -48,6 +50,7 @@
 //!
 //! // Remove host interface
 //! wgapi.remove_interface()?;
+//! # }
 //! # Ok::<(), WireguardInterfaceError>(())
 //! ```
 
@@ -85,6 +88,8 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 // public re-exports
 pub use wgapi::{Kernel, Userspace, WGApi};
+#[cfg(target_os = "windows")]
+pub use wgapi_windows::remove_orphaned_dns_rules;
 pub use wireguard_interface::WireguardInterfaceApi;
 
 use self::{error::WireguardInterfaceError, host::Host, key::Key, net::IpAddrMask, peer::Peer};
