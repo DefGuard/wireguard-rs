@@ -637,7 +637,18 @@ pub(crate) fn clear_dns(ifname: &str) -> Result<(), WireguardInterfaceError> {
 pub(crate) fn clear_dns(ifname: &str) -> Result<(), WireguardInterfaceError> {
     debug!("Removing DNS configuration for interface {ifname}");
 
-    match detect_dns_backend()? {
+    let backend = match detect_dns_backend() {
+        Ok(backend) => backend,
+        Err(error) => {
+            // Without a supported DNS backend no DNS configuration could have been applied through this module.
+            // There is nothing to clear in that case.
+            // Do not let interface removal fail in environments like minimal containers, which have neither systemd-resolved nor resolvconf.
+            debug!("Skipping DNS cleanup for interface {ifname}: {error}");
+            return Ok(());
+        }
+    };
+
+    match backend {
         #[cfg(target_os = "linux")]
         DnsBackend::SystemdResolved => {
             // systemd-resolved drops the configuration of a link on its own once the link is
