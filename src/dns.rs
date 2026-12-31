@@ -637,9 +637,9 @@ pub(crate) fn clear_dns(ifname: &str) -> Result<(), WireguardInterfaceError> {
 pub(crate) fn clear_dns(ifname: &str) -> Result<(), WireguardInterfaceError> {
     debug!("Removing DNS configuration for interface {ifname}");
 
-    match detect_dns_backend()? {
+    match detect_dns_backend() {
         #[cfg(target_os = "linux")]
-        DnsBackend::SystemdResolved => {
+        Ok(DnsBackend::SystemdResolved) => {
             // systemd-resolved drops the configuration of a link on its own once the link is
             // gone, and reverting a link which no longer exists is an error.
             if link_exists(ifname) {
@@ -652,12 +652,17 @@ pub(crate) fn clear_dns(ifname: &str) -> Result<(), WireguardInterfaceError> {
             }
             flush_resolved_caches();
         }
-        DnsBackend::Openresolv { .. } => {
+        Ok(DnsBackend::Openresolv { .. }) => {
             let ifname = construct_resolvconf_ifname(ifname);
             let args = ["-d", &ifname, "-f"];
             debug!("Executing {RESOLVCONF} with args: {args:?}");
             let output = Command::new(RESOLVCONF).args(args).output()?;
             check_command_output_status(output)?;
+        }
+        // No backend, nothing to remove.
+        Err(err) => {
+            debug!("Skipping DNS removal for interface {ifname}: {err}");
+            return Ok(());
         }
     }
 

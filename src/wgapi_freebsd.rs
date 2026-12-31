@@ -13,9 +13,9 @@ impl WireguardInterfaceApi for WGApi<Kernel> {
     /// Creates a WireGuard network interface.
     fn create_interface(&mut self) -> Result<(), WireguardInterfaceError> {
         let _ = bsd::load_wireguard_kernel_module();
-        debug!("Creating interface {}", &self.ifname);
+        debug!("Creating interface {}", self.ifname);
         bsd::create_interface(&self.ifname)?;
-        debug!("Interface {} created successfully", &self.ifname);
+        debug!("Interface {} created successfully", self.ifname);
         Ok(())
     }
 
@@ -124,13 +124,16 @@ impl WireguardInterfaceApi for WGApi<Kernel> {
     /// Remove WireGuard network interface.
     fn remove_interface(&self) -> Result<(), WireguardInterfaceError> {
         // Clear the DNS configuration while the interface is still around.
-        clear_dns(&self.ifname)?;
+        // Remove the interface even if this fails.
+        if let Err(err) = clear_dns(&self.ifname) {
+            warn!("Failed to clear DNS for interface {}: {err}", self.ifname);
+        }
         self.delete_endpoint_routes();
 
-        debug!("Removing interface {}", &self.ifname);
+        debug!("Removing interface {}", self.ifname);
         bsd::delete_interface(&self.ifname)?;
 
-        info!("Interface {} removed successfully", &self.ifname);
+        info!("Interface {} removed successfully", self.ifname);
         Ok(())
     }
 

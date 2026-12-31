@@ -130,8 +130,10 @@ impl WireguardInterfaceApi for WGApi<Kernel> {
             "Clearing the DNS configuration of interface {}",
             self.ifname
         );
-        clear_dns(&self.ifname)?;
-        debug!("DNS cleared for interface {}", self.ifname);
+        // Remove the interface even if this fails.
+        if let Err(err) = clear_dns(&self.ifname) {
+            warn!("Failed to clear DNS for interface {}: {err}", self.ifname);
+        }
 
         debug!("Performing removal of interface {}", self.ifname);
         netlink::delete_interface(&self.ifname)?;
